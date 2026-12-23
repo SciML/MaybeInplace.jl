@@ -2,7 +2,7 @@
 
 [![Join the chat at https://julialang.zulipchat.com #sciml-bridged](https://img.shields.io/static/v1?label=Zulip&message=chat&color=9558b2&labelColor=389826)](https://julialang.zulipchat.com/#narrow/stream/279055-sciml-bridged)
 
-[![CI](https://github.com/SciML/MaybeInplace.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/SciML/MaybeInplace.jl/actions/workflows/CI.yml)
+[![CI](https://github.com/SciML/MaybeInplace.jl/actions/workflows/Tests.yml/badge.svg)](https://github.com/SciML/MaybeInplace.jl/actions/workflows/Tests.yml)
 [![codecov](https://codecov.io/gh/SciML/MaybeInplace.jl/branch/main/graph/badge.svg?)](https://codecov.io/gh/SciML/MaybeInplace.jl)
 [![Package Downloads](https://shields.io/endpoint?url=https://pkgs.genieframework.com/api/v1/badge/MaybeInplace)](https://pkgs.genieframework.com?packages=MaybeInplace)
 [![Aqua QA](https://raw.githubusercontent.com/JuliaTesting/Aqua.jl/master/badge.svg)](https://github.com/JuliaTesting/Aqua.jl)
