@@ -206,14 +206,6 @@ used by `@bangbang` to determine if an array can be setindex-ed or not.
 @inline __copyto!!(::CannotSetindex, x, y) = y
 @inline __copyto!!(::CanSetindex, x, y) = (copyto!(x, y); x)
 
-@inline __broadcast!!(::CannotSetindex, op, x, args...) = broadcast(op, args...)
-@inline __broadcast!!(::CanSetindex, op, x, args...) = (broadcast!(op, x, args...); x)
-
-@inline __sub!!(S, x, args...) = __broadcast!!(S, -, x, x, args...)
-@inline __add!!(S, x, args...) = __broadcast!!(S, +, x, x, args...)
-@inline __mul!!(S, x, args...) = __broadcast!!(S, *, x, x, args...)
-@inline __div!!(S, x, args...) = __broadcast!!(S, /, x, x, args...)
-
 @inline __copy(::CannotSetindex, x) = x
 @inline __copy(::CanSetindex, x) = copy(x)
 
@@ -228,10 +220,7 @@ used by `@bangbang` to determine if an array can be setindex-ed or not.
     return y
 end
 
-const OP_MAPPING = Dict{Symbol, Function}(
-    :copyto! => __copyto!!, :.-= => __sub!!,
-    :.+= => __add!!, :.*= => __mul!!, :./= => __div!!, :copy => __copy
-)
+const OP_MAPPING = Dict{Symbol, Function}(:copyto! => __copyto!!, :copy => __copy)
 
 @inline @generated function __safe_axpy!(α, x, y)
     # In a `@generated` body the arguments are the argument *types*, so the method lookup
