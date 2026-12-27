@@ -20,6 +20,25 @@ include("shared/basictests_setup.jl")
     @test matmul!!(y, x, z) == x * z
 end
 
+@testset "vec multiplication forms" begin
+    A = [1 2; 3 4]
+    x = reshape([2, 3], 2, 1)
+    y = zeros(Int, 2, 1)
+    @bb y = A × vec(x)
+    @test y == reshape([8, 18], 2, 1)
+    @bb y += A × vec(x)
+    @test y == reshape([16, 36], 2, 1)
+
+    z = zeros(Int, 2)
+    @bb z = vec(x) × 2
+    @test z == [4, 6]
+    @bb z += vec(x) × 2
+    @test z == [8, 12]
+
+    rejected = :(z = vec(x) × vec(x))
+    @test_throws ErrorException("`$rejected` cannot be handled. Check the documentation for allowed expressions.") macroexpand(@__MODULE__, :(@bb $rejected))
+end
+
 @testset "__mul! developer interface" begin
     C = zeros(2)
     A = [1.0 2.0; 3.0 4.0]
