@@ -6,57 +6,72 @@ using ArrayInterface: can_setindex, restructure
 ## Main Function
 __is_line(expr) = expr isa LineNumberNode || Meta.isexpr(expr, :line)
 
-function __unblock(expr)
-    while Meta.isexpr(expr, :block)
-        pos = findfirst(!__is_line, expr.args)
-        pos === nothing && break
-        findnext(!__is_line, expr.args, pos + 1) === nothing || break
-        expr = expr.args[pos]
-    end
-    return expr
-end
-
 function __match_expr(expr)
-    expr = __unblock(expr)
     expr isa Expr || return expr
-    first_arg = expr.head === :macrocall ? 3 : 1
-    line = findnext(__is_line, expr.args, first_arg)
-    line === nothing && return expr
-    matched = Expr(expr.head)
-    append!(matched.args, @view expr.args[1:(line - 1)])
-    for i in (line + 1):length(expr.args)
-        __is_line(expr.args[i]) || push!(matched.args, expr.args[i])
+    first_arg = Meta.isexpr(expr, :macrocall) ? 3 : 1
+    if any(__is_line, @view expr.args[first_arg:end])
+        matched = Expr(expr.head)
+        append!(matched.args, (arg for (i, arg) in enumerate(expr.args) if i < first_arg || !__is_line(arg)))
+        expr = matched
     end
-    return matched
+    return Meta.isexpr(expr, :block, 1) ? __match_expr(only(expr.args)) : expr
 end
 
 function __bangbang__(M, iip::Symbol, expr)
-    call = __match_expr(expr)
-    if Meta.isexpr(call, :call) && length(call.args) >= 2
-        f, a = call.args
-        out_of_place = Expr(:call, f, a)
-        append!(out_of_place.args, @view call.args[3:end])
-        return esc(
-            quote
-                if $(iip)
-                    $(expr)
-                else
-                    $(a) = $(out_of_place)
-                end
+    new_expr = nothing
+    if (call = __match_expr(expr)) isa Expr && call.head === :call && length(call.args) >= 2
+        a = call.args[2]
+        new_expr = quote
+            if $(iip)
+                $(expr)
+            else
+                $(a) = $(call)
             end
-        )
+        end
+    end
+    if new_expr !== nothing
+        return esc(new_expr)
     end
     error("`$(iip) $(expr)` cannot be handled. Check the documentation for allowed \
            expressions.")
 end
 
 function __bangbang__(M, expr; depth::Int = 1)
-    new_expr = __rewrite(expr, __match_expr(expr))
-    if new_expr === nothing && Meta.isexpr(expr, :macrocall)
+    new_expr = nothing
+    if (node = __match_expr(expr)) isa Expr && node.head === :call && length(node.args) >= 2
+        f, a = node.args
+        if length(node.args) == 4 && __match_expr(f) === :axpy!
+            new_expr = __handle_axpy(M, a, node.args[3], node.args[4], depth)
+        else
+            new_expr = __mapped_call(f, a, node.args, 3)
+        end
+    elseif Meta.isexpr(node, (:(=), :kw, :+=), 2) &&
+            (call = __match_expr(node.args[2])) isa Expr && call.head === :call && length(call.args) >= 2
+        a = node.args[1]
+        f = __match_expr(call.args[1])
+        add = node.head === :+=
+        if f === :× && (!add || length(call.args) == 3)
+            new_expr = __handle_custom_operator(expr, a, call, add)
+        elseif !add && f isa Symbol
+            if length(call.args) == 2 && f in (:copy, :zero, :similar)
+                b = call.args[2]
+                g = f === :copy ? __copy : f === :zero ? __zero : __similar
+                new_expr = :($(a) = $(g)($(setindex_trait)($(b)), $(b)))
+            else
+                new_expr = __mapped_call(f, a, call.args, 2)
+            end
+        end
+    elseif Meta.isexpr(node, :macrocall, 3) &&
+            node.args[1] in (Symbol("@__dot__"), Symbol("@.")) &&
+            (assignment = __match_expr(node.args[3])) isa Expr && Meta.isexpr(assignment, (:(=), :kw), 2)
+        new_expr = __handle_dot_macro(M, assignment.args[1], assignment.args[2], depth)
+    elseif Meta.isexpr(expr, :macrocall)
         new_expr = __bangbang__(
             M, Base.macroexpand(M, expr; recursive = true);
             depth = depth + 1
         )
+    else
+        new_expr = __handle_dot_op_equals_operators(M, node, depth)
     end
     # If we have updated the expression return it, else throw an error
     if new_expr !== nothing
@@ -66,47 +81,9 @@ function __bangbang__(M, expr; depth::Int = 1)
     error("`$(expr)` cannot be handled. Check the documentation for allowed expressions.")
 end
 
-__rewrite(expr, node) = nothing
-
-function __rewrite(expr, node::Expr)
-    args = node.args
-    if node.head === :call && length(args) >= 2
-        f, a = args
-        if length(args) == 4 && __unblock(f) === :axpy!
-            return __handle_axpy(a, args[3], args[4])
-        end
-        g = get(OP_MAPPING, f, nothing)
-        g === nothing || return __mapped_call(g, a, args, 3)
-    elseif Meta.isexpr(node, (:(=), :kw, :+=), 2)
-        a, rhs = args
-        call = __match_expr(rhs)
-        if Meta.isexpr(call, :call) && length(call.args) >= 2
-            f = __unblock(call.args[1])
-            add = node.head === :+=
-            if f === :× && (!add || length(call.args) == 3)
-                return __handle_custom_operator(expr, a, call, add)
-            elseif !add && f isa Symbol
-                if length(call.args) == 2
-                    b = call.args[2]
-                    g = f === :copy ? __copy : f === :zero ? __zero : f === :similar ? __similar : nothing
-                    g === nothing || return :($(a) = $(g)($(setindex_trait)($(b)), $(b)))
-                end
-                g = get(OP_MAPPING, f, nothing)
-                g === nothing || return __mapped_call(g, a, call.args, 2)
-            end
-        end
-    elseif Meta.isexpr(node, :macrocall, 3) && (args[1] === Symbol("@__dot__") || args[1] === Symbol("@."))
-        assignment = __match_expr(args[3])
-        if Meta.isexpr(assignment, (:(=), :kw), 2)
-            return __handle_dot_macro(assignment.args...)
-        end
-    elseif length(args) == 2
-        return __handle_dot_op_equals_operators(node.head, args[1], args[2])
-    end
-    return nothing
-end
-
-function __mapped_call(g, a, args, first_arg)
+function __mapped_call(f, a, args, first_arg)
+    g = get(OP_MAPPING, f, nothing)
+    g === nothing && return nothing
     call = Expr(:call, g, :($(setindex_trait)($(a))), a)
     append!(call.args, @view args[first_arg:end])
     return :($(a) = $(call))
@@ -117,12 +94,13 @@ function __handle_custom_operator(expr, a, call, add::Bool)
     length(call.args) == 3 || error("Expected `a = b × c` got `$(expr)`")
     b, c = call.args[2], call.args[3]
     b_call, c_call = __match_expr(b), __match_expr(c)
-    vec_b = Meta.isexpr(b_call, :call, 2) && __unblock(b_call.args[1]) === :vec
-    vec_c = Meta.isexpr(c_call, :call, 2) && __unblock(c_call.args[1]) === :vec
+    vec_b = Meta.isexpr(b_call, :call, 2) && __match_expr(b_call.args[1]) === :vec
+    vec_c = Meta.isexpr(c_call, :call, 2) && __match_expr(c_call.args[1]) === :vec
     !add && vec_b && vec_c && return nothing
+    vec_b && (b = b_call.args[2])
+    !vec_b && vec_c && (c = c_call.args[2])
     a_sym = gensym("a")
     if vec_b && !add
-        b = b_call.args[2]
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(a)
@@ -133,7 +111,6 @@ function __handle_custom_operator(expr, a, call, add::Bool)
             end
         end
     elseif vec_b
-        b = b_call.args[2]
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(a)
@@ -144,7 +121,6 @@ function __handle_custom_operator(expr, a, call, add::Bool)
             end
         end
     elseif vec_c && !add
-        c = c_call.args[2]
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(_vec)($a)
@@ -155,7 +131,6 @@ function __handle_custom_operator(expr, a, call, add::Bool)
             end
         end
     elseif vec_c
-        c = c_call.args[2]
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(_vec)($a)
@@ -184,8 +159,10 @@ function __handle_custom_operator(expr, a, call, add::Bool)
     end
 end
 
-function __handle_dot_op_equals_operators(head, a, b)
-    if head === :(.=)
+function __handle_dot_op_equals_operators(M, expr, depth)
+    expr isa Expr && length(expr.args) == 2 || return nothing
+    if expr.head === :(.=)
+        a, b = expr.args
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a) .= $(b)
@@ -194,21 +171,22 @@ function __handle_dot_op_equals_operators(head, a, b)
             end
         end
     end
-    op = head === :(.+=) ? :.+ : head === :(.-=) ? :.- :
-        head === :(.*=) ? :.* : head === :(./=) ? :./ : nothing
+    op = expr.head === :(.+=) ? :.+ : expr.head === :(.-=) ? :.- :
+        expr.head === :(.*=) ? :.* : expr.head === :(./=) ? :./ : nothing
     if op !== nothing
+        al, bl = expr.args
         return quote
-            if $(setindex_trait)($(a)) === $(CanSetindex())
-                $(a) .= $(op)($(a), $(b))
+            if $(setindex_trait)($(al)) === $(CanSetindex())
+                $(al) .= $(op)($(al), $(bl))
             else
-                $(a) = $(op)($(a), $(b))
+                $(al) = $(op)($(al), $(bl))
             end
         end
     end
     return nothing
 end
 
-function __handle_dot_macro(a, f)
+function __handle_dot_macro(M, a, f, depth)
     return quote
         if $(setindex_trait)($(a)) === $(CanSetindex())
             @. $(a) = $(f)
@@ -218,7 +196,7 @@ function __handle_dot_macro(a, f)
     end
 end
 
-function __handle_axpy(α, x, y)
+function __handle_axpy(M, α, x, y, depth)
     return quote
         if $(setindex_trait)($(y)) === $(CanSetindex())
             $(__safe_axpy!)($(α), $(x), $(y))
