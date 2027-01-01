@@ -1,18 +1,31 @@
 module MaybeInplace
 
 using LinearAlgebra: LinearAlgebra, axpy!, mul!
-using MacroTools: MacroTools, @capture
 using ArrayInterface: can_setindex, restructure
 
 ## Main Function
+__is_line(expr) = expr isa LineNumberNode || Meta.isexpr(expr, :line)
+
+function __match_expr(expr)
+    expr isa Expr || return expr
+    first_arg = Meta.isexpr(expr, :macrocall) ? 3 : 1
+    if any(__is_line, @view expr.args[first_arg:end])
+        matched = Expr(expr.head)
+        append!(matched.args, (arg for (i, arg) in enumerate(expr.args) if i < first_arg || !__is_line(arg)))
+        expr = matched
+    end
+    return Meta.isexpr(expr, :block, 1) ? __match_expr(only(expr.args)) : expr
+end
+
 function __bangbang__(M, iip::Symbol, expr)
     new_expr = nothing
-    if @capture(expr, f_(a_, args__))
+    if (call = __match_expr(expr)) isa Expr && call.head === :call && length(call.args) >= 2
+        a = call.args[2]
         new_expr = quote
             if $(iip)
                 $(expr)
             else
-                $(a) = $(f)($(a), $(args...))
+                $(a) = $(call)
             end
         end
     end
@@ -25,37 +38,40 @@ end
 
 function __bangbang__(M, expr; depth::Int = 1)
     new_expr = nothing
-    if @capture(expr, a_ = copy(b_))
-        new_expr = :($(a) = $(__copy)($(setindex_trait)($(b)), $(b)))
-    elseif @capture(expr, a_ = zero(b_))
-        new_expr = :($(a) = $(__zero)($(setindex_trait)($(b)), $(b)))
-    elseif @capture(expr, a_ = similar(b_))
-        new_expr = :($(a) = $(__similar)($(setindex_trait)($(b)), $(b)))
-    elseif @capture(expr, axpy!(α_, x_, y_))
-        new_expr = __handle_axpy(M, α, x, y, depth)
-    elseif @capture(expr, f_(a_, args__))
-        g = get(OP_MAPPING, f, nothing)
-        if g !== nothing
-            new_expr = :($(a) = $(g)($(setindex_trait)($(a)), $(a), $(args...)))
+    if (node = __match_expr(expr)) isa Expr && node.head === :call && length(node.args) >= 2
+        f, a = node.args
+        if length(node.args) == 4 && __match_expr(f) === :axpy!
+            new_expr = __handle_axpy(M, a, node.args[3], node.args[4], depth)
+        else
+            new_expr = __mapped_call(f, a, node.args, 3)
         end
-    elseif @capture(expr, a_ = f_Symbol(b_, args__))
-        g = get(OP_MAPPING, f, nothing)
-        if g !== nothing
-            new_expr = :($(a) = $(g)($(setindex_trait)($(a)), $(a), $(b), $(args...)))
-        elseif f == :×
-            new_expr = __handle_custom_operator(Val{:times}(), M, expr, depth)
+    elseif Meta.isexpr(node, (:(=), :kw, :+=), 2) &&
+            (call = __match_expr(node.args[2])) isa Expr && call.head === :call && length(call.args) >= 2
+        a = node.args[1]
+        f = __match_expr(call.args[1])
+        add = node.head === :+=
+        if f === :× && (!add || length(call.args) == 3)
+            new_expr = __handle_custom_operator(expr, a, call, add)
+        elseif !add && f isa Symbol
+            if length(call.args) == 2 && f in (:copy, :zero, :similar)
+                b = call.args[2]
+                g = f === :copy ? __copy : f === :zero ? __zero : __similar
+                new_expr = :($(a) = $(g)($(setindex_trait)($(b)), $(b)))
+            else
+                new_expr = __mapped_call(f, a, call.args, 2)
+            end
         end
-    elseif @capture(expr, @. a_ = f_)
-        new_expr = __handle_dot_macro(M, a, f, depth)
-    elseif @capture(expr, a_ += ×(b_, c_))
-        new_expr = __handle_custom_operator(Val{:plustimes}(), M, expr, depth)
-    elseif expr.head == :macrocall
+    elseif Meta.isexpr(node, :macrocall, 3) &&
+            node.args[1] in (Symbol("@__dot__"), Symbol("@.")) &&
+            (assignment = __match_expr(node.args[3])) isa Expr && Meta.isexpr(assignment, (:(=), :kw), 2)
+        new_expr = __handle_dot_macro(M, assignment.args[1], assignment.args[2], depth)
+    elseif Meta.isexpr(expr, :macrocall)
         new_expr = __bangbang__(
             M, Base.macroexpand(M, expr; recursive = true);
             depth = depth + 1
         )
     else
-        new_expr = __handle_dot_op_equals_operators(M, expr, depth)
+        new_expr = __handle_dot_op_equals_operators(M, node, depth)
     end
     # If we have updated the expression return it, else throw an error
     if new_expr !== nothing
@@ -65,13 +81,26 @@ function __bangbang__(M, expr; depth::Int = 1)
     error("`$(expr)` cannot be handled. Check the documentation for allowed expressions.")
 end
 
+function __mapped_call(f, a, args, first_arg)
+    g = get(OP_MAPPING, f, nothing)
+    g === nothing && return nothing
+    call = Expr(:call, g, :($(setindex_trait)($(a))), a)
+    append!(call.args, @view args[first_arg:end])
+    return :($(a) = $(call))
+end
+
 ## Custom Operators
-function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, expr, depth)
-    @capture(expr, a_ = ×(b_, c_)) || @capture(expr, a_ += ×(b_, c_)) ||
-        error("Expected `a = b × c` got `$(expr)`")
-    @capture(expr, a_ = ×(vec(b_), vec(c_))) && return nothing
+function __handle_custom_operator(expr, a, call, add::Bool)
+    length(call.args) == 3 || error("Expected `a = b × c` got `$(expr)`")
+    b, c = call.args[2], call.args[3]
+    b_call, c_call = __match_expr(b), __match_expr(c)
+    vec_b = Meta.isexpr(b_call, :call, 2) && __match_expr(b_call.args[1]) === :vec
+    vec_c = Meta.isexpr(c_call, :call, 2) && __match_expr(c_call.args[1]) === :vec
+    !add && vec_b && vec_c && return nothing
+    vec_b && (b = b_call.args[2])
+    !vec_b && vec_c && (c = c_call.args[2])
     a_sym = gensym("a")
-    if @capture(expr, a_ = ×(vec(b_), c_))
+    if vec_b && !add
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(a)
@@ -81,7 +110,7 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
                 $(a) = $(_restructure)($a, $(_vec)($b) * $(c))
             end
         end
-    elseif @capture(expr, a_ += ×(vec(b_), c_))
+    elseif vec_b
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(a)
@@ -91,7 +120,7 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
                 $(a) = $(a) .+ $(_restructure)($a, $(_vec)($b) * $(c))
             end
         end
-    elseif @capture(expr, a_ = ×(b_, vec(c_)))
+    elseif vec_c && !add
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(_vec)($a)
@@ -101,7 +130,7 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
                 $(a) = $(_restructure)($a, $(b) * $(_vec)($c))
             end
         end
-    elseif @capture(expr, a_ += ×(b_, vec(c_)))
+    elseif vec_c
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a_sym) = $(_vec)($a)
@@ -111,7 +140,7 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
                 $(a) = $(a) .+ $(_restructure)($a, $(b) * $(_vec)($c))
             end
         end
-    elseif @capture(expr, a_ = ×(b_, c_))
+    elseif !add
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(__mul!)($(a), $(b), $(c))
@@ -119,7 +148,7 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
                 $(a) = $(_restructure)($a, $(b) * ($c))
             end
         end
-    elseif @capture(expr, a_ += ×(b_, c_))
+    else
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(__mul!)($(a), $(b), $(c), true, true)
@@ -128,13 +157,12 @@ function __handle_custom_operator(op::Union{Val{:times}, Val{:plustimes}}, M, ex
             end
         end
     end
-    return nothing
 end
 
 function __handle_dot_op_equals_operators(M, expr, depth)
-    op = nothing
-    al, bl = nothing, nothing
-    if @capture(expr, a_ .= b_)
+    expr isa Expr && length(expr.args) == 2 || return nothing
+    if expr.head === :(.=)
+        a, b = expr.args
         return quote
             if $(setindex_trait)($(a)) === $(CanSetindex())
                 $(a) .= $(b)
@@ -143,11 +171,10 @@ function __handle_dot_op_equals_operators(M, expr, depth)
             end
         end
     end
-    @capture(expr, a_ .+= b_) && (op = :.+; al = a; bl = b)
-    @capture(expr, a_ .-= b_) && (op = :.-; al = a; bl = b)
-    @capture(expr, a_ .*= b_) && (op = :.*; al = a; bl = b)
-    @capture(expr, a_ ./= b_) && (op = :./; al = a; bl = b)
+    op = expr.head === :(.+=) ? :.+ : expr.head === :(.-=) ? :.- :
+        expr.head === :(.*=) ? :.* : expr.head === :(./=) ? :./ : nothing
     if op !== nothing
+        al, bl = expr.args
         return quote
             if $(setindex_trait)($(al)) === $(CanSetindex())
                 $(al) .= $(op)($(al), $(bl))
