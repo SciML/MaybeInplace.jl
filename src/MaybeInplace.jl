@@ -187,13 +187,20 @@ function __handle_dot_op_equals_operators(M, expr, depth)
 end
 
 function __handle_dot_macro(M, a, f, depth)
+    destination = gensym("destination")
     return quote
-        if $(setindex_trait)($(a)) === $(CanSetindex())
+        local $(destination) = $(a)
+        if $(setindex_trait)($(destination)) === $(CanSetindex())
             @. $(a) = $(f)
         else
-            $(a) = @. $(f)
+            $(a) = $(__dot_assignment_result)($(destination), @. $(f))
         end
     end
+end
+
+@inline __dot_assignment_result(destination, value) = value
+@inline function __dot_assignment_result(destination::AbstractArray{T}, value::Number) where {T}
+    return broadcast(_ -> convert(T, value), destination)
 end
 
 function __handle_axpy(M, α, x, y, depth)
